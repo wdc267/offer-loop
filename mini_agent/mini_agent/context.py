@@ -64,6 +64,43 @@ class ContextManager:
         self._summary_used_chars = 0
         self._snapshot = None
 
+    def request_messages(self, messages, *, memories=None, include_memories=True):
+        """利用剩余预算构造带可选记忆的临时请求，不修改真实历史。
+
+        参数：
+            messages: 已由 prepare 整理的真实历史。
+            memories: 本轮按任务选出的完整记忆，按相关度排列。
+            include_memories: 超限补救时为 False，关闭可选召回。
+        返回值：
+            含工具 schema 的总字符预算内的请求消息列表。
+        异常：
+            ContextBudgetExceeded: 必要历史本身仍超过预算。
+        """
+        from .memory import pack_memories, render_memory
+
+        if self._size(messages) > self.limit:
+            raise ContextBudgetExceeded("必要历史超过请求预算")
+        view = list(messages)
+        if not include_memories or not memories:
+            return view
+        position = next((i for i, message in enumerate(messages)
+                         if message.get("role") != "system"), len(messages))
+
+        def fits(block):
+            """检查完整候选数据块能否放入实际请求。
+
+            参数：
+                block: 包含完整候选记忆的 assistant 消息。
+            返回值：
+                含真实历史和工具 schema 的请求是否在总预算内。
+            """
+            return self._size([*messages[:position], block, *messages[position:]]) <= self.limit
+
+        selected = pack_memories(memories, fits=fits)["records"]
+        if selected:
+            view.insert(position, {"role": "assistant", "content": render_memory(selected)})
+        return view
+
     def register_result(self, message, name, args, status):
         """登记实际回填结果及宿主状态，不向模型泄露内部字段。
 

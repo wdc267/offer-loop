@@ -8,7 +8,7 @@ from .tools import TOOL_SCHEMAS
 
 
 def run_turn(prompt, messages, model, tools, hooks, *, max_steps=8,
-             context=None, context_chars=CONTEXT_CHAR_LIMIT):
+             context=None, context_chars=CONTEXT_CHAR_LIMIT, memories=None):
     """运行一轮对话，直到模型不再请求工具或达到步数上限。
 
     参数：
@@ -20,6 +20,7 @@ def run_turn(prompt, messages, model, tools, hooks, *, max_steps=8,
         max_steps: 本轮最多成功调用执行模型的次数。
         context: 可选的会话压缩管理器。
         context_chars: 未传管理器时使用的字符预算。
+        memories: 本轮候选记忆；只进入临时请求，不进入工作历史。
 
     返回值：
         模型最终答复，或达到步数上限时的提示。
@@ -34,13 +35,16 @@ def run_turn(prompt, messages, model, tools, hooks, *, max_steps=8,
             forced = context.prepare(messages, active)
             while True:
                 try:
-                    reply = model(copy.deepcopy(messages))
+                    view = context.request_messages(messages, memories=memories, include_memories=not forced)
+                    reply = model(copy.deepcopy(view))
                     break
                 except ContextOverflow as exc:
                     if forced:
                         raise ContextBudgetExceeded("重试仍被模型端判定为上下文超限") from exc
-                    context.prepare(messages, active, force=True, continuation=True)
-                    forced = True # 记录已经用过强制压缩
+                    # 只在实际未注入记忆时强制压缩；可选数据不应引入摘要成功前提。
+                    if len(view) == len(messages):
+                        context.prepare(messages, active, force=True, continuation=True)
+                    forced = True # 移除记忆与强制压缩共用一次补救机会
         except ContextBudgetExceeded as exc:
             run_hooks(hooks, "Stop", "上下文预算不足")
             return (f"本轮停止：上下文预算不足（{exc}）。"
