@@ -13,6 +13,8 @@ from .context import CONTEXT_CHAR_LIMIT, ContextManager, ContextOverflow
 from .harness import default_hooks
 from .memory import MemoryStore, handle_memory_command, rank_memories
 from .tools import TOOL_SCHEMAS, make_tools
+from .tasks import TaskStore
+from .task_runner import handle_task_command
 
 DEMO_RESUME = "demo_resume.md"
 
@@ -139,6 +141,7 @@ def run_session(model, workspace, prompt=None, *, context_chars=CONTEXT_CHAR_LIM
     messages = [system.copy()]
     session_id = uuid4().hex
     memory = MemoryStore(workspace.parent / ".mini_agent" / "memory.json")
+    tasks = TaskStore(workspace)
     artifacts = ArtifactStore(workspace.parent / ".mini_agent" / "sessions" / session_id)
     context = ContextManager(store=artifacts, schemas=TOOL_SCHEMAS, limit=context_chars,
                              summarize=getattr(model, "summarize", None))
@@ -146,6 +149,7 @@ def run_session(model, workspace, prompt=None, *, context_chars=CONTEXT_CHAR_LIM
     hooks = default_hooks(workspace, confirm=input, artifacts=artifacts)
     print(f"归档位置：{artifacts.root}（大结果和压缩历史将以明文保存，不自动清理）")
     print(f"记忆位置：{memory.path}（明文长期保存；/memory 管理；相关记忆可能随真实任务外发）")
+    print(f"检查点位置：{tasks.root}（明文保存输入和结果；/task 显式恢复，不自动重放未知写入）")
 
     def submit(query):
         """先分发本地管理命令，再为普通任务初始化模型及召回。
@@ -159,6 +163,8 @@ def run_session(model, workspace, prompt=None, *, context_chars=CONTEXT_CHAR_LIM
             ValueError: 模型配置非法。
         """
         nonlocal model, context
+        if query.split(maxsplit=1)[0] == "/task":
+            return handle_task_command(query, tasks, tools, hooks)
         if query.split(maxsplit=1)[0] == "/memory":
             result = handle_memory_command(query, memory, session_id=session_id, confirm=input)
             if result["reset_context"]:
@@ -180,7 +186,7 @@ def run_session(model, workspace, prompt=None, *, context_chars=CONTEXT_CHAR_LIM
         print(submit(prompt) if prompt.strip() else "请输入非空指令。")
         return
 
-    print("输入 /exit 退出；/memory list 查看记忆。")
+    print("输入 /exit 退出；/memory list 查看记忆；/task list 查看任务。")
     while True:
         try:
             query = input("mini_agent >> ")

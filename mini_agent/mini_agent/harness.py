@@ -30,8 +30,56 @@ def run_hooks(hooks, event, *args):
     return None
 
 
+def execute_tool(call, tools, hooks, *, before_execute=None):
+    """执行一次工具调用，返回独立于消息正文的执行状态。
+
+    参数：
+        call: 带 id、工具名和 JSON 参数的模型调用。
+        tools: 工具名到函数的映射。
+        hooks: 事件名到回调列表的映射。
+        before_execute: 可选的无参数回调，在所有执行前检查通过后、工具调用前运行。
+
+    返回值：
+        含 status（ok、error 或 denied）和原始 tool 消息 message 的字典；
+        executed 标记是否实际尝试调用工具，执行后 args 保留权限检查使用的参数对象。
+
+    异常：
+        before_execute 的异常原样向上传播，不执行工具或触发 PostToolUse；
+        工具抛出的 KeyboardInterrupt 及非 OSError、TypeError、ValueError 异常原样传播。
+    """
+    name = call["function"]["name"]
+    message = {"role": "tool", "tool_call_id": call["id"]}
+    outcome = {"status": "error", "message": message, "executed": False}
+    try:
+        args = json.loads(call["function"]["arguments"])
+        if not isinstance(args, dict):
+            raise ValueError("参数必须是 JSON 对象")
+        if name not in tools:
+            raise ValueError("未知工具")
+    except (TypeError, ValueError) as exc:
+        message["content"] = f"工具失败：{exc}"
+        return outcome
+
+    reason = run_hooks(hooks, "PreToolUse", name, args)
+    if reason is not None:
+        outcome["status"] = "denied"
+        message["content"] = str(reason)
+        return outcome
+    if before_execute is not None:
+        before_execute()
+    try:
+        status, result = "ok", tools[name](**args)
+    except (OSError, TypeError, ValueError) as exc:
+        status, result = "error", f"工具失败：{exc}"
+
+    run_hooks(hooks, "PostToolUse", name, status, result)
+    message["content"] = result
+    outcome.update(status=status, executed=True, args=args)
+    return outcome
+
+
 def run_tool(call, tools, hooks, *, on_result=None):
-    """执行一次工具调用；错误和拒绝也作为工具结果回填。
+    """复用结构化执行并回填工具消息，仅登记实际执行后的结果。
 
     参数：
         call: 带 id、工具名和 JSON 参数的模型调用。
@@ -40,31 +88,16 @@ def run_tool(call, tools, hooks, *, on_result=None):
         on_result: 可选的宿主结果登记函数，接收消息、工具名、参数与状态。
 
     返回值：
-        带原始 tool_call_id 的 tool 消息。
+        带原始 tool_call_id 的 tool 消息，包括错误或拒绝原因。
+
+    异常：
+        工具中断、未转换的工具异常及 on_result 的异常原样向上传播。
     """
     name = call["function"]["name"]
-    message = {"role": "tool", "tool_call_id": call["id"]}
-    try:
-        args = json.loads(call["function"]["arguments"])
-        if not isinstance(args, dict):
-            raise ValueError("参数必须是 JSON 对象")
-        if name not in tools:
-            raise ValueError("未知工具")
-    except (TypeError, ValueError) as exc:
-        return {**message, "content": f"工具失败：{exc}"}
-
-    reason = run_hooks(hooks, "PreToolUse", name, args)
-    if reason is not None:
-        return {**message, "content": str(reason)}
-    try:
-        status, result = "ok", tools[name](**args)
-    except (OSError, TypeError, ValueError) as exc:
-        status, result = "error", f"工具失败：{exc}"
-
-    run_hooks(hooks, "PostToolUse", name, status, result)
-    message["content"] = result
-    if on_result is not None:
-        on_result(message, name, args, status)
+    outcome = execute_tool(call, tools, hooks)
+    message = outcome["message"]
+    if on_result is not None and outcome["executed"]:
+        on_result(message, name, outcome["args"], outcome["status"])
     return message
 
 
