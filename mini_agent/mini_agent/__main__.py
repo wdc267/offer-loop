@@ -53,9 +53,11 @@ def demo_model(messages):
     }]}
 
 
-def live_model():
+def live_model(*, schemas=None):
     """用环境变量创建 OpenAI 兼容模型调用函数。
 
+    参数：
+        schemas: 本次允许的工具定义；None 使用普通对话工具，空列表不向模型提供工具。
     返回值：
         接收消息列表并返回 assistant 消息的可调用对象。
 
@@ -83,7 +85,9 @@ def live_model():
             含文本或 tool_calls 的 assistant 消息。
         """
         try:
-            response = client.chat.completions.create(model=model, messages=messages, tools=TOOL_SCHEMAS)
+            allowed = TOOL_SCHEMAS if schemas is None else schemas
+            options = {"tools": allowed} if allowed else {}
+            response = client.chat.completions.create(model=model, messages=messages, **options)
         except BadRequestError as exc:
             body = exc.body
             if isinstance(body, dict):
@@ -91,7 +95,11 @@ def live_model():
                 if isinstance(error, dict) and error.get("code") == "context_length_exceeded":
                     raise ContextOverflow("context_length_exceeded") from exc
             raise
-        reply = response.choices[0].message
+        choice = response.choices[0]
+        if schemas == [] and (getattr(choice, "finish_reason", "stop") != "stop"
+                              or getattr(choice.message, "refusal", None)):
+            raise ValueError("出题请求未完整结束或被拒绝")
+        reply = choice.message
         return reply.model_dump(include={"role", "content", "tool_calls"}, exclude_none=True)
 
     def summarize(messages):
@@ -117,7 +125,8 @@ def live_model():
     return ask
 
 
-def run_session(model, workspace, prompt=None, *, context_chars=CONTEXT_CHAR_LIMIT, model_factory=None):
+def run_session(model, workspace, prompt=None, *, context_chars=CONTEXT_CHAR_LIMIT, model_factory=None,
+                knowledge_path=None, interview_model_factory=None, notify_external=False):
     """运行共享历史和工具工作区的多轮会话，或执行单条指令。
 
     参数：
@@ -126,6 +135,9 @@ def run_session(model, workspace, prompt=None, *, context_chars=CONTEXT_CHAR_LIM
         prompt: 可选的单次指令；未传时进入 REPL。
         context_chars: 消息和工具 schema 的 JSON 字符预算。
         model_factory: 首条普通任务到来时才调用的模型工厂。
+        knowledge_path: 显式选择的只读知识文件或目录；默认仅授权指定 JavaGuide PDF。
+        interview_model_factory: 生成面试报告时才初始化的无工具模型工厂。
+        notify_external: 是否在首条普通任务执行前提示内容会发送至模型端点。
     异常：
         ImportError: 普通任务需要的可选模型依赖未安装。
         ValueError: 模型配置或上下文预算非法。
@@ -147,9 +159,9 @@ def run_session(model, workspace, prompt=None, *, context_chars=CONTEXT_CHAR_LIM
                              summarize=getattr(model, "summarize", None))
     tools = make_tools(workspace, artifacts=artifacts)
     hooks = default_hooks(workspace, confirm=input, artifacts=artifacts)
-    print(f"归档位置：{artifacts.root}（大结果和压缩历史将以明文保存，不自动清理）")
-    print(f"记忆位置：{memory.path}（明文长期保存；/memory 管理；相关记忆可能随真实任务外发）")
-    print(f"检查点位置：{tasks.root}（明文保存输入和结果；/task 显式恢复，不自动重放未知写入）")
+    selected_knowledge = (Path(knowledge_path).absolute() if knowledge_path is not None
+                          else workspace.parent / "参考文档" / "JavaGuide面试突击版5.0.pdf")
+    external_notified = False
 
     def submit(query):
         """先分发本地管理命令，再为普通任务初始化模型及召回。
@@ -162,10 +174,30 @@ def run_session(model, workspace, prompt=None, *, context_chars=CONTEXT_CHAR_LIM
             ImportError: 缺少真实模型依赖。
             ValueError: 模型配置非法。
         """
-        nonlocal model, context
-        if query.split(maxsplit=1)[0] == "/task":
+        nonlocal model, context, external_notified
+        command = query.split(maxsplit=1)[0]
+        if command == "/location":
+            if query.strip() != "/location":
+                return "用法：/location"
+            return "\n".join([
+                f"workspace：{workspace}",
+                f"当前归档：{artifacts.root}",
+                f"memory：{memory.path}",
+                f"tasks：{tasks.root}",
+                f"interviews：{workspace.parent / '.mini_agent' / 'interviews'}",
+                f"reports：{workspace / 'reports'}",
+                f"knowledge：{selected_knowledge}",
+            ])
+        if command == "/interview":
+            from .interview_cli import handle_interview_command
+
+            return handle_interview_command(
+                query, workspace, selected_knowledge, model_factory=interview_model_factory,
+                context_chars=context_chars, confirm=input,
+            )
+        if command == "/task":
             return handle_task_command(query, tasks, tools, hooks)
-        if query.split(maxsplit=1)[0] == "/memory":
+        if command == "/memory":
             result = handle_memory_command(query, memory, session_id=session_id, confirm=input)
             if result["reset_context"]:
                 messages[:] = [system.copy()]
@@ -175,6 +207,9 @@ def run_session(model, workspace, prompt=None, *, context_chars=CONTEXT_CHAR_LIM
         if model is None:
             model = model_factory()
             context.summarize = getattr(model, "summarize", None)
+        if notify_external and not external_notified:
+            print("输入、工具结果和相关记忆将发送至模型端点。", flush=True)
+            external_notified = True
         try:
             memories = rank_memories(memory.load(), query)
         except (OSError, ValueError, RuntimeError):
@@ -186,7 +221,7 @@ def run_session(model, workspace, prompt=None, *, context_chars=CONTEXT_CHAR_LIM
         print(submit(prompt) if prompt.strip() else "请输入非空指令。")
         return
 
-    print("输入 /exit 退出；/memory list 查看记忆；/task list 查看任务。")
+    print("命令：/location · /memory · /task · /interview · /exit")
     while True:
         try:
             query = input("mini_agent >> ")
@@ -203,6 +238,7 @@ def main():
     """准备项目下的固定工作区，再启动离线或真实模型会话。"""
     parser = argparse.ArgumentParser(description="MiniAgent 简历 Harness demo")
     parser.add_argument("--live", action="store_true", help="调用 OpenAI 兼容模型")
+    parser.add_argument("--knowledge", type=Path, help="只读知识文件或目录；面试任务默认使用指定 JavaGuide PDF")
     parser.add_argument("--context-chars", type=int, default=CONTEXT_CHAR_LIMIT,
                         help="消息和工具定义的 JSON 字符预算（默认 50000，不等于 token）")
     parser.add_argument("prompt", nargs="?", help="单次指令；省略时进入多轮对话")
@@ -228,14 +264,22 @@ def main():
     except (OSError, RuntimeError) as exc:
         parser.error(f"无法初始化工作区：{exc}")
 
-    print(f"简历工作区：{workspace}", flush=True)
-    if args.live:
-        print("普通任务的输入、工具结果和相关记忆会发送给模型端点；记忆管理命令仅在本地执行。", flush=True)
-    else:
+    if not args.live and (args.prompt is None or not args.prompt.lstrip().startswith("/")):
         print("离线指令：读简历、分析简历、修改简历、删除简历、上一条指令。")
     try:
+        def interview_model_factory():
+            """为集成出题创建无工具模型，避免继承简历修改权限。
+
+            返回值：
+                真实模型调用函数。
+            """
+            return live_model(schemas=[])
+
         run_session(None if args.live else demo_model, workspace, args.prompt,
-                    context_chars=args.context_chars, model_factory=live_model if args.live else None)
+                    context_chars=args.context_chars, model_factory=live_model if args.live else None,
+                    knowledge_path=args.knowledge,
+                    interview_model_factory=interview_model_factory if args.live else None,
+                    notify_external=args.live)
     except ImportError:
         parser.error('请先运行 python -m pip install -e ".[live]"')
     except ValueError as exc:

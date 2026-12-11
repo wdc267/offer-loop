@@ -3,5 +3,5 @@
   "python.testing.pytestEnabled": true,
   "python.testing.pytestArgs": ["tests"],
   "python.testing.cwd": "${workspaceFolder}/mini_agent",
-  "python.terminal.activateEnvironment": true
+  "python.terminal.activateEnvironment": false
 }
