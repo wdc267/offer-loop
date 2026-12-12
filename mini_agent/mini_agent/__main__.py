@@ -204,6 +204,14 @@ def run_session(model, workspace, prompt=None, *, context_chars=CONTEXT_CHAR_LIM
                 context = ContextManager(store=artifacts, schemas=TOOL_SCHEMAS, limit=context_chars,
                                          summarize=getattr(model, "summarize", None))
             return result["text"]
+        from .interview_intent import handle_interview_request
+
+        interview_result = handle_interview_request(
+            query, workspace, selected_knowledge, model_factory=interview_model_factory,
+            context_chars=context_chars, ask=input,
+        )
+        if interview_result is not None:
+            return interview_result
         if model is None:
             model = model_factory()
             context.summarize = getattr(model, "summarize", None)
@@ -221,7 +229,7 @@ def run_session(model, workspace, prompt=None, *, context_chars=CONTEXT_CHAR_LIM
         print(submit(prompt) if prompt.strip() else "请输入非空指令。")
         return
 
-    print("命令：/location · /memory · /task · /interview · /exit")
+    print("直接输入需求，例如：帮我出面试题。/exit 退出，/location 查看路径；原有命令仍可使用。")
     while True:
         try:
             query = input("mini_agent >> ")

@@ -104,6 +104,25 @@ def test_chunks_preserve_headings_paragraphs_and_bound_preview(tmp_path):
     assert len({hit["id"] for hit in hits}) == len(hits)
 
 
+def test_long_block_keeps_original_breaks_and_merges_short_tail():
+    """长段落保留空格、换行与硬切边界，跳过断点空白后仍能合并下一段。"""
+    parts = ["甲" * 2000, "乙" * 1000, "丙" * 2000, "丁" * 2000]
+    text = parts[0] + " \t　" + parts[1] + "\r\n" + parts[2] + parts[3] + "尾\n\n下段"
+    assert list(knowledge._chunks(text)) == [*parts, "尾\n\n下段"]
+
+
+def test_top_matches_break_ties_by_source_not_query_term_order(tmp_path):
+    """多词命中同分时按片段顺序截取前几条，而非按倒排表访问顺序；重复检索结果不变。"""
+    path = tmp_path / "tie.md"
+    headings = [f"# {'alpha' if i % 2 else 'zulu'} {i}" for i in range(50)]
+    path.write_text("\n".join(headings), encoding="utf-8")
+    store = KnowledgeStore(path)
+    for limit in (1, 5, 20):
+        matches = store.search("zulu alpha", limit)
+        assert [item["content"] for item in matches] == headings[:limit]
+        assert len({item["score"] for item in matches}) == 1
+
+
 def test_compatibility_ideographs_match_without_changing_source(tmp_path):
     """验证兼容偏旁规范化后可中文召回，但片段原文仍保持原样。"""
     (tmp_path / "guide.txt").write_text("Java ⾯试技术，⽤户缓存。", encoding="utf-8")

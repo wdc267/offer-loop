@@ -3,6 +3,10 @@
 import copy
 import json
 import sys
+from collections import Counter
+
+from .json_utils import compact_json
+from .memory import MAX_RECALL_CHARS, pack_memories, render_memory
 
 CONTEXT_CHAR_LIMIT = 50_000
 SUMMARY_SYSTEM = (
@@ -32,7 +36,7 @@ def request_chars(messages, schemas):
     返回值：
         含 JSON 结构及转义的字符数，不等于 token 数。
     """
-    return len(json.dumps({"messages": messages, "tools": schemas}, ensure_ascii=False, separators=(",", ":")))
+    return len(compact_json({"messages": messages, "tools": schemas}))
 
 
 class ContextManager:
@@ -76,28 +80,17 @@ class ContextManager:
         异常：
             ContextBudgetExceeded: 必要历史本身仍超过预算。
         """
-        from .memory import pack_memories, render_memory
-
-        if self._size(messages) > self.limit:
+        remaining = self.limit - request_chars(messages, self.schemas)
+        if remaining < 0:
             raise ContextBudgetExceeded("必要历史超过请求预算")
         view = list(messages)
         if not include_memories or not memories:
             return view
-        position = next((i for i, message in enumerate(messages)
-                         if message.get("role") != "system"), len(messages))
-
-        def fits(block):
-            """检查完整候选数据块能否放入实际请求。
-
-            参数：
-                block: 包含完整候选记忆的 assistant 消息。
-            返回值：
-                含真实历史和工具 schema 的请求是否在总预算内。
-            """
-            return self._size([*messages[:position], block, *messages[position:]]) <= self.limit
-
-        selected = pack_memories(memories, fits=fits)["records"]
+        # 非空列表插入一项还需一个分隔逗号。候选本身的精确计量只在记忆模块做一次。
+        budget = min(MAX_RECALL_CHARS, max(0, remaining - bool(messages)))
+        selected = pack_memories(memories, max_chars=budget)["records"]
         if selected:
+            position = next((i for i, m in enumerate(view) if m.get("role") != "system"), len(view))
             view.insert(position, {"role": "assistant", "content": render_memory(selected)})
         return view
 
@@ -126,16 +119,6 @@ class ContextManager:
         self._results = {key: value for key, value in self._results.items() if key in present}
         for result in self._results.values():
             result["seen"] = True
-
-    def _size(self, messages):
-        """计量当前执行请求。
-
-        参数：
-            messages: 待计量历史。
-        返回值：
-            请求 JSON 字符数。
-        """
-        return request_chars(messages, self.schemas)
 
     def _shorten(self, result, keep):
         """将成功读取正文外置或缩短已发布预览，不改参数与失败结果。
@@ -205,28 +188,40 @@ class ContextManager:
         参数：
             messages: 工作历史。
             force: 是否进一步收缩预览。
+        返回值：
+            整理前后的完整请求字符数，只在本次整理内复用。
         异常：
             OSError: 结果归档失败。
         """
-        live = {id(m) for m in messages}
-        results = [r for key, r in self._results.items() if key in live]
-        # 第一层：单个结果超过 12,000 字符就尝试外置，不要求整个请求已经超预算。
+        before = size = request_chars(messages, self.schemas)
+        if not self._results:
+            return before, size
+        occurrences = Counter(map(id, messages))
+        results = [r for key, r in self._results.items() if key in occurrences]
+        # 超大结果即使预算充足也先外置；批量完成后只重算一次。
+        changed = False
         for result in results:
             if len(result["message"]["content"]) > self.large_result_limit:
-                self._shorten(result, self.preview_chars)
-        # 普通模式下，请求已能容纳就不再缩短；强制模式下仍继续，为服务端超限补救。
-        if self._size(messages) <= self.limit and not force:
-            return
-        consumed = [r for r in results if r["seen"]]
-        ordered = consumed[:-3] + consumed[-3:] + [r for r in results if not r["seen"]]
-        # 第二层：先处理已发送结果，再处理新结果；分两遍从少量预览收缩到仅留引用。
-        for keep in (256, 0):
-            for result in ordered:
-                # 普通模式尝试留出 20% 余量；强制模式不在此提前返回，继续尝试缩短所有结果。
-                if self._size(messages) <= int(self.limit * 0.8) and not force:
-                    return
-                # 首次可见结果至少留少量预览；已读结果可以只留归档引用。
-                self._shorten(result, max(keep, 256) if not result["seen"] else keep)
+                changed |= self._shorten(result, self.preview_chars)
+        if changed:
+            size = request_chars(messages, self.schemas)
+        if size <= self.limit and not force:
+            return before, size
+        seen = [r for r in results if r["seen"]]
+        ordered = seen + [r for r in results if not r["seen"]]
+        # 未读结果至少保留 256 字预览；只有已读结果才进入第二轮收缩。
+        target = int(self.limit * 0.8)
+        for keep, batch in ((256, ordered), (0, seen)):
+            for result in batch:
+                if size <= target and not force:
+                    return before, size
+                message = result["message"]
+                original = message["content"]
+                if self._shorten(result, keep):
+                    # 仅正文变化；按 JSON 转义后的差额和同一对象的出现次数计量。
+                    delta = len(compact_json(message["content"])) - len(compact_json(original))
+                    size += delta * occurrences[id(message)]
+        return before, size
 
     def _protected(self, messages, active):
         """选择系统、当前请求、最新批次及本轮潜在副作用批次。
@@ -374,20 +369,26 @@ class ContextManager:
         # 没有成功保存快照就不能丢弃历史，避免摘要失败后连原文也无法核查。
         if self._snapshot is None:
             return None
-        candidate = list(messages)
-        while self._size(candidate) > self.limit:
-            old = next((i for i, m in enumerate(candidate) if m.get("role") != "system" and m is not active), None)
-            active_index = next(i for i, m in enumerate(candidate) if m is active)
-            # 已没有当前问题之前的旧消息可裁剪，不能继续删本轮内容来强行满足预算。
-            if old is None or old >= active_index:
-                return None
-            # 以下一条用户消息为边界移除完整旧轮次，避免把工具调用与回填结果拆开。
-            end = next((i for i in range(old + 1, active_index + 1)
-                        if candidate[i].get("role") == "user"), active_index)
-            preserved_systems = [m for m in candidate[old:end] if m.get("role") == "system"]
-            candidate = [*candidate[:old], *preserved_systems, *candidate[end:]]
+        start = next(i for i, m in enumerate(messages) if m is active)
+        # 系统约束与整个当前轮必留；从最新旧轮向前装入，遇到放不下的消息即可停止。
+        systems = [m for m in messages[:start] if m.get("role") == "system"]
+        remaining = self.limit - request_chars([*systems, *messages[start:]], self.schemas)
+        if remaining < 0:
+            return None
+        cut = start
+        for i in range(start - 1, -1, -1):
+            message = messages[i]
+            if message.get("role") == "system":
+                continue
+            remaining -= len(compact_json(message)) + 1  # 必留列表非空，每项多一个逗号。
+            if remaining < 0:
+                break
+            if message.get("role") == "user":
+                cut = i
+        else:
+            cut = 0  # 整段都能容纳，包括开头可能没有用户消息的旧摘要。
         print("[Context] 摘要失败，已归档的部分旧上下文不可见。", file=sys.stderr)
-        return candidate
+        return [m for i, m in enumerate(messages) if i >= cut or m.get("role") == "system"]
 
     def prepare(self, messages, active, *, force=False, continuation=False):
         """执行低成本整理和有界摘要，必要时消耗一次强制压缩机会。
@@ -406,21 +407,16 @@ class ContextManager:
         # 新的逻辑模型请求才重置额度；服务端超限后的补救传 continuation=True，沿用原额度。
         if not continuation:
             self._summary_calls, self._summary_used_chars, self._snapshot = 0, 0, None
-        before = self._size(messages)
         try:
-            # 优先外置大结果、缩短读取预览，不立即调用摘要模型。
-            self._cheap(messages, force)
+            before, after = self._cheap(messages, force)
         except (OSError, ValueError) as exc:
             raise ContextBudgetExceeded("工具结果归档失败，保留原文并停止") from exc
         # 只有本地字符预算满足且未要求强制压缩时，才可跳过摘要。
         # force=True 表示服务端已经拒绝；本地字符数不等于 token 数，不能仅凭本地通过就放行。
-        if self._size(messages) <= self.limit and not force:
-            if self._size(messages) != before:
-                print(f"[Context] {before} → {self._size(messages)} 字符，预算 {self.limit}", file=sys.stderr)
+        if after <= self.limit and not force:
+            if after != before:
+                print(f"[Context] {before} → {after} 字符，预算 {self.limit}", file=sys.stderr)
             return False
-        # force 是本次传入的强制要求；strong 是当前阶段；forced 记录是否已使用强制机会。
-        # 普通摘要也算压缩，但不会把 forced 置为 True。
-        forced = force
         # 正常情况先普通、后强制；服务端补救直接走强制阶段，不再重复普通摘要。
         for strong in ([True] if force else [False, True]):
             try:
@@ -441,14 +437,14 @@ class ContextManager:
                 fallback = self._fallback(messages, active)
                 if fallback is not None:
                     messages[:] = fallback
-                    return forced
+                    return False
                 raise ContextBudgetExceeded("摘要失败且必要输入仍超限") from exc
-            forced = forced or strong
             # 摘要生成成功不等于请求能放下，必须把摘要、保留消息和工具定义一起重新计量。
-            if self._size(candidate) <= self.limit:
+            after = request_chars(candidate, self.schemas)
+            if after <= self.limit:
                 # 切片赋值保留 messages 列表身份，让会话其他持有者看到同一次历史替换。
                 messages[:] = candidate
-                print(f"[Context] {'强制' if strong else '自动'}摘要：{before} → {self._size(messages)} 字符", file=sys.stderr)
-                return forced
+                print(f"[Context] {'强制' if strong else '自动'}摘要：{before} → {after} 字符", file=sys.stderr)
+                return strong
             # 普通候选仍超限时进入强制阶段；强制候选仍超限则离开循环并停止。
         raise ContextBudgetExceeded("强制摘要后必要输入仍超过上下文预算")

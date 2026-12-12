@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from mini_agent.interview import InterviewGenerator, InterviewValidationError, _source_quote, demo_interview_model
+from mini_agent.interview import InterviewGenerator, _source_quote, demo_interview_model
 from mini_agent.knowledge import KnowledgeStore
 
 
@@ -47,7 +47,7 @@ def test_empty_retrieval_cannot_generate_questions(materials):
 
 
 def test_forged_citation_is_rejected(materials):
-    """模型伪造资料编号或原文时不得产出可保存报告。"""
+    """模型持续伪造引文时丢弃原题，改用不含伪造结论的本地模板。"""
     workspace, root, task = materials
 
     def model(messages):
@@ -64,16 +64,19 @@ def test_forged_citation_is_rejected(materials):
             body["questions"][0]["quote"] = "原文中不存在的技术结论"
         return {"role": "assistant", "content": json.dumps(body, ensure_ascii=False)}
 
-    with pytest.raises(ValueError, match="引用"):
-        InterviewGenerator(workspace, KnowledgeStore(root), model)(task)
+    result = InterviewGenerator(workspace, KnowledgeStore(root), model)(task)
+    assert "本地岗位模板" in result["report"]
+    assert "不存在的依据" not in result["report"]
+    assert any("修复未通过" in note for note in result["audit"]["notes"])
 
 
 def test_necessary_evidence_over_budget_stops(materials):
-    """必要材料超预算时停止，不通过摘要或裁剪丢失出题证据。"""
+    """必要材料超预算时不外发裁剪证据，使用明确标记的本地模板交付。"""
     workspace, root, task = materials
-    with pytest.raises(ValueError, match="预算"):
-        InterviewGenerator(workspace, KnowledgeStore(root), demo_interview_model,
-                           context_chars=100)(task)
+    result = InterviewGenerator(workspace, KnowledgeStore(root), demo_interview_model,
+                                context_chars=100)(task)
+    assert "本地岗位模板" in result["report"]
+    assert "预算" in result["audit"]["notes"][0]
 
 
 def test_tool_call_cannot_bypass_fixed_flow(materials):
@@ -90,14 +93,15 @@ def test_tool_call_cannot_bypass_fixed_flow(materials):
         """
         return {"role": "assistant", "tool_calls": [{"id": "write"}]}
 
-    with pytest.raises(ValueError, match="工具"):
-        InterviewGenerator(workspace, KnowledgeStore(root), model)(task)
+    result = InterviewGenerator(workspace, KnowledgeStore(root), model)(task)
+    assert "工具" in result["audit"]["notes"][0]
+    assert "本地岗位模板" in result["report"]
     assert (workspace / "resume.md").read_text(encoding="utf-8") == "使用 Java 实现教学队列"
 
 
 @pytest.mark.parametrize("fault", ["topic_id", "reference_id", "resume_quote", "jd_quote"])
 def test_question_must_match_actual_inputs_and_retrieval(materials, fault):
-    """题目必须关联实际检索考点、片段和输入原文，任一伪造均拒绝。"""
+    """引用非法的原题不能直接交付，修复仍失败时替换为岗位模板。"""
     workspace, root, task = materials
 
     def model(messages):
@@ -113,8 +117,10 @@ def test_question_must_match_actual_inputs_and_retrieval(materials, fault):
             body["questions"][0][fault] = "不存在的依据"
         return {"content": json.dumps(body, ensure_ascii=False)}
 
-    with pytest.raises(ValueError, match="引用"):
-        InterviewGenerator(workspace, KnowledgeStore(root), model)(task)
+    result = InterviewGenerator(workspace, KnowledgeStore(root), model)(task)
+    assert "本地岗位模板" in result["report"]
+    assert "不存在的依据" not in result["report"]
+    assert any("修复未通过" in note for note in result["audit"]["notes"])
 
 
 def test_optional_memory_is_preserved_and_not_written(materials, monkeypatch):
@@ -178,8 +184,9 @@ def test_host_topic_ids_bind_questions_to_retrieved_chunks(materials, cross_topi
 
     generator = InterviewGenerator(workspace, KnowledgeStore(root), model)
     if cross_topic:
-        with pytest.raises(InterviewValidationError, match="第 1 条题目：参考引用编号无效"):
-            generator(task)
+        result = generator(task)
+        assert "本地岗位模板" in result["report"]
+        assert any("参考引用编号无效" in note for note in result["audit"]["notes"])
     else:
         report = generator(task)["report"]
         assert report.startswith("1、")
@@ -231,7 +238,7 @@ def test_source_quote_only_repairs_unique_whitespace_matches(quote, content, exp
 
 @pytest.mark.parametrize("source", ["Java 线程安全；Java\t线程安全", "Java 线程不安全"])
 def test_ambiguous_or_rewritten_quote_cannot_generate_report(materials, source):
-    """纯空白匹配存在多个候选或引文改变非空白文字时，不得生成报告。"""
+    """技术引文有歧义或改写时拒绝原题，但仍可交付标明降级的模板题。"""
     workspace, root, task = materials
     (root / "java.md").write_text(source, encoding="utf-8")
 
@@ -250,5 +257,6 @@ def test_ambiguous_or_rewritten_quote_cannot_generate_report(materials, source):
             body["questions"][0]["quote"] = "Java\n线程安全"
         return {"content": json.dumps(body, ensure_ascii=False)}
 
-    with pytest.raises(InterviewValidationError, match="第 1 条题目：技术引用不匹配"):
-        InterviewGenerator(workspace, KnowledgeStore(root), model)(task)
+    result = InterviewGenerator(workspace, KnowledgeStore(root), model)(task)
+    assert "本地岗位模板" in result["report"]
+    assert any("技术引用不匹配" in note for note in result["audit"]["notes"])

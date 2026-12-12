@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from mini_agent.interview import InterviewGenerator, demo_interview_model
+from mini_agent.interview import InterviewGenerator
 from mini_agent.interview_cli import handle_interview_command
 from mini_agent.interview_tasks import InterviewStore
 from mini_agent.knowledge import KnowledgeStore
@@ -80,7 +80,7 @@ def test_optional_search_uses_only_technical_terms_and_never_blocks_questions(ma
         assert refs[0]["retrieved_at"]
     else:
         assert refs == []
-        assert "使用模型知识" in result["audit"]["notes"][-1]
+        assert any("使用模型知识" in note for note in result["audit"]["notes"])
     assert len(requests) == (0 if mode == "unconfigured" else 1)
 
 

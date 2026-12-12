@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
+from .json_utils import unique_object
 from .tools import resume_path
 
 MAX_FILE_BYTES = 2 * 1024 * 1024
@@ -151,22 +152,15 @@ def task_status(steps):
     return "completed" if all(step["status"] == "completed" for step in steps) else "pending"
 
 
-def unique_object(pairs):
-    """拒绝重复 JSON 字段。
+def valid_hash(value):
+    """判断字段是否为 SHA-256 十六进制摘要。
 
     参数：
-        pairs: JSON 对象键值对。
+        value: 待校验字段。
     返回值：
-        唯一字段字典。
-    异常：
-        ValueError: 字段重复。
+        是否为合法摘要。
     """
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("检查点字段重复")
-        result[key] = value
-    return result
+    return isinstance(value, str) and DIGEST.fullmatch(value) is not None
 
 
 def validate(task, workspace):
@@ -211,8 +205,7 @@ def validate(task, workspace):
             是否为完整的有界哈希映射。
         """
         return (isinstance(value, dict) and set(value) == expected_paths
-                and all(item is None or isinstance(item, str) and DIGEST.fullmatch(item)
-                        for item in value.values()) and value[path] is not None)
+                and value[path] is not None and all(item is None or valid_hash(item) for item in value.values()))
 
     if not states(task["inputs"]):
         raise ValueError("任务输入证据不合法")
@@ -272,6 +265,13 @@ def validate(task, workspace):
 class TaskStore:
     """保存固定任务检查点，不恢复会话或开放任意文件访问。"""
 
+    _directory = "tasks"
+    _validate = staticmethod(validate)
+    _file_error = "检查点不是普通文件或超过 2 MiB"
+    _size_error = "检查点超过 2 MiB"
+    _content_error = "检查点版本、JSON 或内容不合法；原文件未修改"
+    _id_error = "检查点 ID 与文件名不一致"
+
     def __init__(self, workspace):
         """绑定工作区和宿主固定任务目录。
 
@@ -279,7 +279,7 @@ class TaskStore:
             workspace: 项目简历工作区。
         """
         self.workspace = Path(workspace).absolute()
-        self.root = self.workspace.parent / ".mini_agent" / "tasks"
+        self.root = self.workspace.parent / ".mini_agent" / self._directory
 
     def _path(self, task_id):
         """验证 ID 和路径后返回检查点位置。
@@ -345,19 +345,19 @@ class TaskStore:
         path = self._path(task_id)
         metadata = path.stat()
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > MAX_FILE_BYTES:
-            raise ValueError("检查点不是普通文件或超过 2 MiB")
+            raise ValueError(self._file_error)
         with path.open("rb") as stream:
             raw = stream.read(MAX_FILE_BYTES + 1)
         check_path(path)
         if len(raw) > MAX_FILE_BYTES:
-            raise ValueError("检查点超过 2 MiB")
+            raise ValueError(self._size_error)
         try:
             task = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
-            validate(task, self.workspace)
+            self._validate(task, self.workspace)
         except (ValueError, TypeError, KeyError, RecursionError):
-            raise ValueError("检查点版本、JSON 或内容不合法；原文件未修改") from None
+            raise ValueError(self._content_error) from None
         if task["id"] != task_id:
-            raise ValueError("检查点 ID 与文件名不一致")
+            raise ValueError(self._id_error)
         return task
 
     def save(self, task):
@@ -365,6 +365,8 @@ class TaskStore:
 
         参数：
             task: 拟提交完整任务；调用者执行期间持有 lock。
+        返回值：
+            无。
         异常：
             ValueError: 旧文件损坏、任务非法、不可变字段变化或大小超限。
             OSError: 存储失败，原检查点保持原样。
@@ -389,20 +391,37 @@ class TaskStore:
                 if old["status"] in {"completed", "unknown", "stale"}:
                     if any(old[key] != new[key] for key in STEP_FIELDS - {"status", "error"}):
                         raise ValueError("不能改写已保存的终态证据")
+        self._commit(task, path, MAX_FILE_BYTES, os, uuid4)
+
+    def _commit(self, task, path, limit, os_module, new_id):
+        """将已通过业务校验的任务原子提交，失败保留临时文件。
+
+        参数：
+            task: 已校验任务，旧文件复核与状态检查由调用方负责。
+            path: 已通过路径检查的目标文件。
+            limit: 序列化后的字节上限。
+            os_module: 调用模块的系统接口，保留故障注入行为。
+            new_id: 调用模块的临时文件唯一 ID 工厂。
+        返回值：
+            无。
+        异常：
+            ValueError: 大小超限或路径非法。
+            OSError: 写入、同步或替换失败，原检查点不变。
+        """
         raw = serialized(task).encode("utf-8")
-        if len(raw) > MAX_FILE_BYTES:
-            raise ValueError("检查点超过 2 MiB")
+        if len(raw) > limit:
+            raise ValueError(self._size_error)
         self.root.mkdir(parents=True, exist_ok=True)
         check_path(path)
-        temporary = self.root / f".{task['id']}.{uuid4().hex}.tmp"
+        temporary = self.root / f".{task['id']}.{new_id().hex}.tmp"
         check_path(temporary)
         with temporary.open("xb") as stream:
             stream.write(raw)
             stream.flush()
-            os.fsync(stream.fileno())
+            os_module.fsync(stream.fileno())
         check_path(temporary)
         check_path(path)
-        os.replace(temporary, path)
+        os_module.replace(temporary, path)
 
     def list_ids(self):
         """有界列出检查点 ID，不解析可能损坏的记录。

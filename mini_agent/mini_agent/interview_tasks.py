@@ -2,14 +2,13 @@
 
 import copy
 import hashlib
-import json
 import os
 import stat
 from pathlib import Path
 from uuid import uuid4
 
-from .tasks import (DIGEST, MAX_FILE_BYTES, MAX_TEXT_CHARS, TASK_ID, TaskStore,
-                    check_path, digest, file_hash, serialized, unique_object)
+from .tasks import (MAX_FILE_BYTES, MAX_TEXT_CHARS, TASK_ID, TaskStore,
+                    check_path, digest, file_hash, valid_hash)
 
 MAX_EVIDENCE_BYTES = 16 * 1024 * 1024
 MAX_EVIDENCE_COUNT = 200
@@ -39,25 +38,20 @@ def relative_input(value):
     异常：
         ValueError: 路径不规范、越界或格式不支持。
     """
-    if (not isinstance(value, str) or not value or len(value) > 1000
-            or "\\" in value or "\x00" in value or Path(value).is_absolute()
-            or any(part in {"", ".", ".."} or ":" in part or Path(part).is_reserved()
-                   for part in value.split("/"))
-            or Path(value).as_posix() != value
-            or Path(value).suffix.lower() not in {".md", ".txt", ".pdf"}):
-        raise ValueError("输入必须是工作区内规范相对 .md/.txt/.pdf 路径")
+    if not isinstance(value, str) or not value or len(value) > 1000:
+        raise ValueError("路径必须是 1 至 1000 字符的非空文本")
+    if "\\" in value:
+        raise ValueError("路径请使用 / 分隔目录，不支持反斜杠")
+    if "\x00" in value:
+        raise ValueError("路径不能包含空字符")
+    if Path(value).is_absolute() or ":" in value:
+        raise ValueError("必须提供工作区相对路径，不能使用绝对路径或盘符")
+    if (any(part in {"", ".", ".."} or Path(part).is_reserved() for part in value.split("/"))
+            or Path(value).as_posix() != value):
+        raise ValueError("路径不能包含空目录、.、.. 或系统保留名称")
+    if Path(value).suffix.lower() not in {".md", ".txt", ".pdf"}:
+        raise ValueError("文件后缀必须是 .md/.txt/.pdf；路径输入框仅接受单个路径，不接受整句出题请求")
     return value
-
-
-def valid_hash(value):
-    """判断字段是否为 SHA-256 十六进制摘要。
-
-    参数：
-        value: 待校验字段。
-    返回值：
-        是否为合法摘要。
-    """
-    return isinstance(value, str) and DIGEST.fullmatch(value) is not None
 
 
 def validate_evidence(evidence):
@@ -185,14 +179,12 @@ def input_versions(workspace, resume, jd):
 class InterviewStore(TaskStore):
     """复用固定任务路径检查和操作系统锁，隔离保存面试检查点。"""
 
-    def __init__(self, workspace):
-        """绑定工作区和独立 interviews 目录。
-
-        参数：
-            workspace: 输入及报告所属工作区。
-        """
-        super().__init__(workspace)
-        self.root = self.workspace.parent / ".mini_agent" / "interviews"
+    _directory = "interviews"
+    _validate = staticmethod(validate)
+    _file_error = "检查点必须是至多 2 MiB 的普通文件"
+    _size_error = "面试检查点超过 2 MiB"
+    _content_error = "面试检查点不合法；原文件未修改"
+    _id_error = "面试检查点 ID 与文件名不一致"
 
     def create(self, resume_path, jd_path):
         """创建并持久化输入版本，不生成报告或恢复聊天。
@@ -215,40 +207,13 @@ class InterviewStore(TaskStore):
             self.save(task)
         return task
 
-    def load(self, task_id):
-        """有界读取并严格校验面试检查点，不修复或覆盖坏库。
-
-        参数：
-            task_id: 宿主生成的合法任务 ID。
-        返回值：
-            已校验任务字典。
-        异常：
-            ValueError: 文件、版本、重复字段或状态不合法。
-            OSError: 检查点读取失败。
-        """
-        path = self._path(task_id)
-        metadata = path.stat()
-        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > MAX_FILE_BYTES:
-            raise ValueError("检查点必须是至多 2 MiB 的普通文件")
-        with path.open("rb") as stream:
-            raw = stream.read(MAX_FILE_BYTES + 1)
-        check_path(path)
-        if len(raw) > MAX_FILE_BYTES:
-            raise ValueError("面试检查点超过 2 MiB")
-        try:
-            task = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
-            validate(task, self.workspace)
-        except (ValueError, TypeError, KeyError, RecursionError):
-            raise ValueError("面试检查点不合法；原文件未修改") from None
-        if task["id"] != task_id:
-            raise ValueError("面试检查点 ID 与文件名不一致")
-        return task
-
     def save(self, task):
         """原子提交检查点，禁止篡改定义、完成草稿或终态证据。
 
         参数：
             task: 拟保存的完整任务；执行期间由调用方持锁。
+        返回值：
+            无。
         异常：
             ValueError: 坏库、非法状态转移、不可变字段变化或大小超限。
             OSError: 持久化失败；不回滚已发生操作。
@@ -269,20 +234,7 @@ class InterviewStore(TaskStore):
                 immutable.update(FIELDS - {"status", "error"})
             if any(old.get(key) != task.get(key) for key in immutable):
                 raise ValueError("不能改写完成草稿或终态证据")
-        raw = serialized(task).encode("utf-8")
-        if len(raw) > MAX_FILE_BYTES:
-            raise ValueError("面试检查点超过 2 MiB")
-        self.root.mkdir(parents=True, exist_ok=True)
-        check_path(path)
-        temporary = self.root / f".{task['id']}.{uuid4().hex}.tmp"
-        check_path(temporary)
-        with temporary.open("xb") as stream:
-            stream.write(raw)
-            stream.flush()
-            os.fsync(stream.fileno())
-        check_path(temporary)
-        check_path(path)
-        os.replace(temporary, path)
+        self._commit(task, path, MAX_FILE_BYTES, os, uuid4)
 
 
 class InterviewRunner:
@@ -416,7 +368,11 @@ class InterviewRunner:
             validate_audit(audit)
             generated = {**task, "draft": report, "draft_hash": digest(report),
                          "evidence": copy.deepcopy(result["evidence"]), "audit": audit}
-        except (ValueError, OSError, TypeError):
+        except (ValueError, OSError, TypeError) as exc:
+            from .interview import InterviewValidationError
+
+            if isinstance(exc, InterviewValidationError):
+                task["audit"] = {"references": [], "notes": [f"生成失败：{exc}"]}
             self._save(task, "failed", "generation_failed")
             return False
         if not self._inputs_valid(task):
@@ -495,6 +451,9 @@ class InterviewRunner:
                     return task
             elif task["status"] in {"failed", "denied"}:
                 self._save(task, "draft")
+            for note in task.get("audit", {}).get("notes", []):
+                if note.startswith(("出题交付：", "第 ", "考点分析降级：", "题目生成降级：")):
+                    print(note)
             print(task["draft"])
             answer = self.confirm("保存这些面试题？[y/N] ")
             if not isinstance(answer, str) or answer.strip().lower() not in {"y", "yes", "是"}:

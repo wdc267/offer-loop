@@ -63,9 +63,26 @@ def handle_interview_command(query, workspace, knowledge_path, *, model_factory=
             try:
                 if model_factory is not None:
                     print("简历、JD 和相关背景将发送至模型；联网搜索仅发送白名单技术关键词。")
-                model = model_factory() if model_factory is not None else demo_interview_model
-                search = web_search_factory() if model_factory is not None else None
-                return InterviewGenerator(workspace, KnowledgeStore(knowledge_path), model,
+                model = None
+
+                def invoke(messages):
+                    """延迟初始化模型，让初始化或调用失败进入本地兜底。
+
+                    参数：
+                        messages: 当前无工具请求。
+                    返回值：
+                        模型响应。
+                    """
+                    nonlocal model
+                    if model is None:
+                        model = model_factory() if model_factory is not None else demo_interview_model
+                    return model(messages)
+
+                try:
+                    search = web_search_factory() if model_factory is not None else None
+                except Exception:
+                    search = None
+                return InterviewGenerator(workspace, KnowledgeStore(knowledge_path), invoke,
                                           context_chars=context_chars, web_search=search)(current)
             except EvidenceInsufficient:
                 print("面试任务未生成有效考点或题目，未保存。")

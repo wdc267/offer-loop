@@ -1,6 +1,7 @@
 """只读本地知识库：有界分块、英文词与中文双字 BM25，不执行资料中的指令。"""
 
 import hashlib
+import heapq
 import io
 import math
 import os
@@ -156,14 +157,18 @@ def _chunks(text: str):
         if current and (heading or len(current) + 2 + len(block) > MAX_CHUNK_CHARS):
             yield current
             current = ""
-        while len(block) > MAX_CHUNK_CHARS:
-            split = max(block.rfind(" ", 0, MAX_CHUNK_CHARS + 1), block.rfind("\n", 0, MAX_CHUNK_CHARS + 1))
-            if split < MAX_CHUNK_CHARS // 2:
-                split = MAX_CHUNK_CHARS
-            yield block[:split].strip()
-            block = block[split:].strip()
-        if block:
-            current = current + "\n\n" + block if current else block
+        # 只复制当前片段；每次切下整个剩余段落会让长文本的复制量呈平方增长。
+        start = 0
+        while len(block) - start > MAX_CHUNK_CHARS:
+            end = start + MAX_CHUNK_CHARS
+            split = max(block.rfind(" ", start, end + 1), block.rfind("\n", start, end + 1))
+            if split - start < MAX_CHUNK_CHARS // 2:
+                split = end
+            yield block[start:split].rstrip()
+            start = split
+            while block[start].isspace():  # 整段已 strip，末尾一定有非空白字符。
+                start += 1
+        current = current + "\n\n" + block[start:] if current else block[start:]
     if current:
         yield current
 
@@ -189,8 +194,8 @@ class KnowledgeStore:
         self._records = None
         self._files = {}
         self._postings = {}
-        self._lengths = {}
-        self._average = 1.0
+        self._ids = ()
+        self._norms = ()
 
     def _sources(self) -> list[Path]:
         """有界遍历明确授权范围，拒绝所有链接及特殊文件。
@@ -248,7 +253,7 @@ class KnowledgeStore:
         records = {}
         files = {}
         postings = defaultdict(list)
-        lengths = {}
+        lengths = []
         byte_count = char_count = 0
         for path in self._sources():
             data = _read_bytes(path)
@@ -270,14 +275,17 @@ class KnowledgeStore:
                     record = {"id": chunk_id, "source": source, "version": version, "content": content, "page": page}
                     records[chunk_id] = record
                     counts = _terms(content)
-                    lengths[chunk_id] = sum(counts.values())
+                    # 倒排表使用全局片段序号，同分时直接按来源与片段顺序比较。
+                    index = len(lengths)
+                    lengths.append(sum(counts.values()))
                     for term, frequency in counts.items():
-                        postings[term].append((chunk_id, frequency))
+                        postings[term].append((index, frequency))
                     position += 1
+        average = max(1.0, sum(lengths) / max(1, len(lengths)))
+        self._norms = tuple(1.2 * (0.25 + 0.75 * length / average) for length in lengths)
+        self._ids = tuple(records)
         self._files = files
         self._postings = dict(postings)
-        self._lengths = lengths
-        self._average = max(1.0, sum(lengths.values()) / max(1, len(lengths)))
         self._records = records
 
     def _verify(self, source: str) -> None:
@@ -326,13 +334,14 @@ class KnowledgeStore:
             if not matches:
                 continue
             inverse = math.log(1 + (count - len(matches) + 0.5) / (len(matches) + 0.5))
-            for chunk_id, frequency in matches:
-                norm = 1.2 * (0.25 + 0.75 * self._lengths[chunk_id] / self._average)
-                scores[chunk_id] += inverse * frequency * 2.2 / (frequency + norm)
-        order = {chunk_id: position for position, chunk_id in enumerate(self._records)}
-        ranked = sorted(scores, key=lambda chunk_id: (-scores[chunk_id], order[chunk_id]))[:limit]
-        return [{**self._records[chunk_id], "content": self._records[chunk_id]["content"][:MAX_PREVIEW_CHARS],
-                 "score": scores[chunk_id]} for chunk_id in ranked]
+            for index, frequency in matches:
+                scores[index] += inverse * frequency * 2.2 / (frequency + self._norms[index])
+        ranked = heapq.nsmallest(limit, scores, key=lambda i: (-scores[i], i))
+        results = []
+        for index in ranked:
+            record = self._records[self._ids[index]]
+            results.append({**record, "content": record["content"][:MAX_PREVIEW_CHARS], "score": scores[index]})
+        return results
 
     def read_chunk(self, chunk_id) -> dict:
         """按稳定片段 ID 回读完整内容，并检查来源未发生版本变化。

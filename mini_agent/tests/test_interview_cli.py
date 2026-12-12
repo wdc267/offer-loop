@@ -89,8 +89,9 @@ def test_default_corpus_is_only_selected_javaguide(workspace, monkeypatch):
     assert received == [workspace.parent / "参考文档" / "JavaGuide面试突击版5.0.pdf"]
 
 
-def test_endpoint_failure_is_checkpointed_without_private_error(workspace, capsys):
-    """端点异常记录为生成失败，不泄漏异常正文或执行保存。"""
+def test_endpoint_failure_is_checkpointed_without_private_error(workspace, capsys, monkeypatch):
+    """模型初始化失败仍交付模板草稿，记录安全原因且保存仍需审批。"""
+    monkeypatch.setattr("builtins.input", lambda _: "n")
     def unavailable():
         """模拟端点初始化失败。
 
@@ -103,12 +104,14 @@ def test_endpoint_failure_is_checkpointed_without_private_error(workspace, capsy
                     knowledge_path=workspace.parent / "knowledge", interview_model_factory=unavailable)
     checkpoint = next((workspace.parent / ".mini_agent" / "interviews").glob("task_*.json"))
     task = json.loads(checkpoint.read_text(encoding="utf-8"))
-    assert task["status"] == "failed"
+    assert task["status"] == "denied"
+    assert "本地岗位模板" in task["draft"]
     assert not (workspace / "reports").exists()
     output = capsys.readouterr()
     assert "private-endpoint-detail" not in output.out + output.err
-    assert "模型配置或端点调用不可用" in output.out
-    assert "generation_failed" in output.out
+    assert "模型初始化或端点调用不可用" in output.out
+    assert "本地岗位模板 5 道" in output.out
+    assert "private-endpoint-detail" not in json.dumps(task)
 
 
 def test_no_retrieval_still_displays_numbered_questions(workspace, capsys, monkeypatch):
@@ -125,15 +128,17 @@ def test_no_retrieval_still_displays_numbered_questions(workspace, capsys, monke
 
 
 @pytest.mark.parametrize(("fault", "message"), [
-    ("topic_id", "第 1 条题目：考点引用标识无效"),
-    ("reference_id", "第 1 条题目：参考引用编号无效"),
-    ("quote", "第 1 条题目：技术引用不匹配"),
-    ("resume_quote", "第 1 条题目：简历引用不在原文中"),
-    ("jd_quote", "第 1 条题目：JD 引用不在原文中"),
+    ("topic_id", "第 1 题：考点引用标识无效"),
+    ("reference_id", "第 1 题：参考引用编号无效"),
+    ("quote", "第 1 题：技术引用不匹配"),
+    ("resume_quote", "第 1 题：简历引用不在原文中"),
+    ("jd_quote", "第 1 题：JD 引用不在原文中"),
     ("json", "模型没有返回完整 JSON 对象"),
 ])
-def test_generation_validation_reports_safe_reason_without_private_text(workspace, capsys, fault, message):
-    """生成校验失败显示受控原因和题目序号，不泄漏非法字段或改变检查点格式。"""
+def test_generation_validation_reports_safe_reason_without_private_text(workspace, capsys, monkeypatch, fault, message):
+    """失败原题以模板兜底，终端与详情保留受控原因但不泄漏非法字段。"""
+    monkeypatch.setattr("builtins.input", lambda _: "n")
+    monkeypatch.setattr("mini_agent.interview_cli.configured_search", lambda: None)
     from mini_agent.interview import demo_interview_model
 
     def model(messages):
@@ -167,9 +172,10 @@ def test_generation_validation_reports_safe_reason_without_private_text(workspac
     checkpoint = next((workspace.parent / ".mini_agent" / "interviews").glob("task_*.json"))
     text = checkpoint.read_text(encoding="utf-8")
     task = json.loads(text)
-    assert task["status"] == "failed"
-    assert task["error"] == "generation_failed"
-    assert task["draft"] is None
+    assert task["status"] == "denied"
+    assert task["error"] == "permission_denied"
+    assert "本地岗位模板" in task["draft"]
+    assert any(message in note for note in task["audit"]["notes"])
     assert "private-invalid-model-text" not in text
     assert not (workspace / "reports").exists()
     output = capsys.readouterr()

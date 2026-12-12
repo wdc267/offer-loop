@@ -39,9 +39,11 @@ class InterviewValidationError(ValueError):
         "question_fields": "题目字段非法、为空或超限",
         "topic": "考点引用标识无效",
         "chunk": "参考引用编号无效或不属于该考点",
-        "resume": "简历引用不在原文中",
-        "jd": "JD 引用不在原文中",
+        "resume": "简历引用不在原文中，未找到精确匹配或唯一的纯空白差异匹配",
+        "jd": "JD 引用不在原文中，未找到精确匹配或唯一的纯空白差异匹配",
         "quote": "技术引用不匹配或仅空白匹配时无法唯一定位",
+        "endpoint": "模型初始化或端点调用不可用",
+        "inputs": "简历或 JD 没有有效文本，无法依据资料出题",
     }
 
     def __init__(self, code, index=None):
@@ -156,23 +158,31 @@ class InterviewGenerator:
         try:
             view = context.request_messages(messages, memories=memories)
             try:
-                return _parse(self.model(view))
+                reply = self.model(view)
             except ContextOverflow:
                 if view == messages:
                     raise InterviewValidationError("budget") from None
-                return _parse(self.model(messages))
+                try:
+                    reply = self.model(messages)
+                except ContextOverflow:
+                    raise
+                except Exception:
+                    raise InterviewValidationError("endpoint") from None
+            except Exception:
+                raise InterviewValidationError("endpoint") from None
+            return _parse(reply)
         except (ContextBudgetExceeded, ContextOverflow):
             raise InterviewValidationError("budget") from None
 
     def __call__(self, task):
-        """读取输入、分析考点并结合可选参考生成编号草稿。
+        """读取有效资料并逐题交付草稿，模型或引用失败时有界修复与本地兜底。
 
         参数：
             task: 含 resume/jd 相对路径的宿主任务。
         返回值：
             report 编号题目、evidence 本地版本及 audit 参考快照和降级说明。
         异常：
-            ValueError: 资料、预算、引用或模型输出非法。
+            ValueError: 必要资料不可用或没有有效文本。
             OSError: 本地输入无法读取。
         """
         tools = make_tools(self.workspace)
@@ -184,16 +194,15 @@ class InterviewGenerator:
         except (OSError, ValueError, RuntimeError):
             print("[Memory] 记忆不可用，本轮不加载；原文件未修改。", file=sys.stderr)
             memories = []
-        plan = self._ask({"stage": "plan", "resume": resume, "jd": jd,
-                          "instruction": '按岗位与简历选择1至5个考点，返回 {"topics":[{"topic":"考点","query":"检索词"}]}。'}, memories)
-        topics = plan.get("topics")
-        if set(plan) != {"topics"} or not isinstance(topics, list) or not 1 <= len(topics) <= 5:
-            raise EvidenceInsufficient("考点分析为空或非法，依据不足")
+        if not resume.strip() or not jd.strip():
+            raise InterviewValidationError("inputs")
+        try:
+            topics = self._plan(resume, jd, memories)
+        except InterviewValidationError as exc:
+            return self._fallback(jd, f"考点分析降级：{exc}")
         references, covered, notes, versions = {}, [], [], {}
         for index, topic in enumerate(topics, 1):
-            if not isinstance(topic, dict) or set(topic) != {"topic", "query"}:
-                raise InterviewValidationError("plan")
-            name, query = _text(topic["topic"], 100), _text(topic["query"], 200)
+            name, query = topic["topic"], topic["query"]
             topic_id = f"topic_{index}"
             covered.append({"topic_id": topic_id, "topic": name})
             refs, local_versions, topic_notes = self._references(topic_id, name, query)
@@ -210,11 +219,146 @@ class InterviewGenerator:
                     '不得把Java线程等无关知识硬套到Agent问题。可使用模型知识，'
                     '没有合适参考时reference_id和quote均为null；采用参考时选择该考点的参考ID，'
                     'quote逐字复制连续原文并保留空白。不得宣称最新真题或虚构候选人经历。')}
-        body = self._ask(data, memories)
-        result = self._report(body, resume, jd, references, covered)
+        try:
+            body = self._ask(data, memories)
+        except InterviewValidationError as exc:
+            return self._fallback(jd, f"题目生成降级：{exc}")
+        result, delivery_notes = self._deliver(body, data, memories)
         result["evidence"] = [{"source": source, "version": version} for source, version in versions.items()]
-        result["audit"] = {"references": list(references.values()), "notes": list(dict.fromkeys(notes))}
+        result["audit"] = {"references": list(references.values()),
+                           "notes": list(dict.fromkeys(notes + delivery_notes))}
         return result
+
+    def _plan(self, resume, jd, memories):
+        """获取并完整校验考点，避免非法分析结果进入检索。
+
+        参数：
+            resume: 已读取的简历文本。
+            jd: 已读取的岗位文本。
+            memories: 可选背景记忆。
+        返回值：
+            一至五个合法考点。
+        异常：
+            InterviewValidationError: 请求或考点结构非法。
+        """
+        plan = self._ask({"stage": "plan", "resume": resume, "jd": jd,
+                          "instruction": '按岗位与简历选择1至5个考点，返回 {"topics":[{"topic":"考点","query":"检索词"}]}。'}, memories)
+        topics = plan.get("topics")
+        if (set(plan) != {"topics"} or not isinstance(topics, list)
+                or not 1 <= len(topics) <= 5):
+            raise InterviewValidationError("plan")
+        for topic in topics:
+            if not isinstance(topic, dict) or set(topic) != {"topic", "query"}:
+                raise InterviewValidationError("plan")
+            _text(topic["topic"], 100)
+            _text(topic["query"], 200)
+        return topics
+
+    def _templates(self, jd):
+        """用真实岗位片段生成不预设候选人经历的五道本地模板题。
+
+        参数：
+            jd: 已读取且非空的岗位文本。
+        返回值：
+            标明本地模板来源的问题列表。
+        """
+        excerpt = " ".join(jd.split())[:100]
+        return [f"【本地岗位模板】针对岗位描述片段“{excerpt}”，{question}？" for question in (
+            "你如何理解其中的核心能力要求",
+            "如果需要落实这些要求，你会如何设计一个最小可行方案",
+            "你会如何验证方案的正确性与效果",
+            "面对相关场景中的异常与失败，你会如何定位和恢复",
+            "你会如何分析相关方案的取舍与适用边界",
+        )]
+
+    def _fallback(self, jd, reason):
+        """模型无法交付时返回本地模板和脱敏原因，不伪装成定制生成。
+
+        参数：
+            jd: 已读取的有效岗位文本。
+            reason: 宿主生成的受控失败原因。
+        返回值：
+            含模板报告及审计说明的完整生成结果。
+        """
+        questions = self._templates(jd)
+        return {"report": "".join(f"{index}、{text}\n" for index, text in enumerate(questions, 1)),
+                "evidence": [], "audit": {"references": [], "notes": [
+                    reason, "出题交付：5 道题，直接通过 0 道，修复通过 0 道，本地岗位模板 5 道。"]}}
+
+    def _checked(self, question, data):
+        """复用严格报告校验检查单题，返回问题正文及空白修正说明。
+
+        参数：
+            question: 待核验的单题对象。
+            data: 本轮生成使用的真实材料和参考。
+        返回值：
+            问题正文和空白修正说明列表。
+        异常：
+            InterviewValidationError: 单题校验不通过。
+        """
+        references = {item["id"]: item for item in data["references"]}
+        result = self._report({"questions": [question]}, data["resume"], data["jd"],
+                              references, data["topics"])
+        return result["report"].partition("、")[2].strip(), result["notes"]
+
+    def _deliver(self, body, data, memories):
+        """逐题验收并集中修复一次，剩余问题用本地模板替换。
+
+        参数：
+            body: 模型返回的题目对象。
+            data: 原始生成请求，不包含待拒绝的模型输出。
+            memories: 可选背景记忆。
+        返回值：
+            报告对象和包含序号、原因、降级结果的审计说明。
+        """
+        questions = body.get("questions")
+        if (set(body) != {"questions"} or not isinstance(questions, list)
+                or not 1 <= len(questions) <= 5):
+            result = self._fallback(data["jd"], "题目生成降级：题目为空或结构非法")
+            return {"report": result["report"], "evidence": []}, result["audit"]["notes"]
+        texts, failures, notes = {}, {}, []
+        for index, question in enumerate(questions):
+            try:
+                texts[index], fixes = self._checked(question, data)
+                if fixes:
+                    notes.append(f"第 {index + 1} 题：" + "".join(fixes))
+            except InterviewValidationError as exc:
+                failures[index] = str(exc).split("：", 1)[-1]
+        direct, repaired = len(texts), 0
+        repair_reason = ""
+        replacements = []
+        if failures:
+            request = {**data, "stage": "repair", "instruction": (
+                data["instruction"] + f"仅重新生成 {len(failures)} 道替换题，按待修复顺序返回。"
+                "不得预设候选人具有原文未说明的经历；不要输出已通过的题目。"),
+                "failures": [{"index": index + 1, "reason": reason}
+                             for index, reason in failures.items()]}
+            try:
+                response = self._ask(request, memories)
+                replacements = response.get("questions")
+                if (set(response) != {"questions"} or not isinstance(replacements, list)
+                        or len(replacements) != len(failures)):
+                    replacements = []
+                    repair_reason = "修复回复题目数量或结构非法"
+            except InterviewValidationError as exc:
+                repair_reason = f"修复请求失败：{exc}"
+        templates = self._templates(data["jd"])
+        for offset, (index, reason) in enumerate(failures.items()):
+            try:
+                if not replacements:
+                    raise InterviewValidationError("question_fields")
+                texts[index], fixes = self._checked(replacements[offset], data)
+                repaired += 1
+                outcome = "修复后通过" + ("，已还原引文空白" if fixes else "")
+            except InterviewValidationError as exc:
+                texts[index] = templates[index]
+                detail = repair_reason or str(exc).split("：", 1)[-1]
+                outcome = f"修复未通过（{detail}），已替换为本地岗位模板题"
+            notes.append(f"第 {index + 1} 题：{reason}；{outcome}。")
+        notes.append(f"出题交付：{len(texts)} 道题，直接通过 {direct} 道，"
+                     f"修复通过 {repaired} 道，本地岗位模板 {len(failures) - repaired} 道。")
+        report = "".join(f"{index + 1}、{texts[index]}\n" for index in range(len(questions)))
+        return {"report": report, "evidence": []}, notes
 
     def _references(self, topic_id, name, query):
         """获取可选参考，本地不足时仅用白名单技术词进行有界搜索。
@@ -279,7 +423,7 @@ class InterviewGenerator:
             references: 实际获取的本地或网络参考。
             covered: 宿主考点 ID 和名称列表。
         返回值：
-            仅含编号问题的 report 与空 evidence，调用方补充审计证据。
+            编号问题 report、空 evidence 及空白还原 notes，调用方补充审计证据。
         异常：
             ValueError: 题目、输入引文、考点或可选参考引用非法。
         """
@@ -288,7 +432,7 @@ class InterviewGenerator:
                 or not 1 <= len(questions) <= 5):
             raise EvidenceInsufficient("题目为空或结构非法")
         topics = {item["topic_id"] for item in covered}
-        lines = []
+        lines, notes = [], []
         for index, question in enumerate(questions, 1):
             fields = {"topic_id", "question", "resume_quote", "jd_quote", "reference_id", "quote"}
             if not isinstance(question, dict) or set(question) != fields:
@@ -301,10 +445,13 @@ class InterviewGenerator:
                 raise InterviewValidationError("question_fields", index) from None
             if question["topic_id"] not in topics:
                 raise InterviewValidationError("topic", index)
-            if question["resume_quote"] not in resume:
-                raise InterviewValidationError("resume", index)
-            if question["jd_quote"] not in jd:
-                raise InterviewValidationError("jd", index)
+            for field, source, code, label in (("resume_quote", resume, "resume", "简历"),
+                                                ("jd_quote", jd, "jd", "JD")):
+                restored = _source_quote(question[field], source)
+                if restored is None:
+                    raise InterviewValidationError(code, index)
+                if restored != question[field]:
+                    notes.append(f"{label}引文仅空白不同，已唯一定位并还原连续原文。")
             if question["reference_id"] is not None or question["quote"] is not None:
                 if not isinstance(question["reference_id"], str):
                     raise InterviewValidationError("chunk", index)
@@ -320,7 +467,7 @@ class InterviewGenerator:
             if not text or any(ord(char) < 32 or ord(char) == 127 for char in text):
                 raise InterviewValidationError("question_fields", index)
             lines.append(f"{index}、{text}？")
-        return {"report": "\n".join(lines) + "\n", "evidence": []}
+        return {"report": "\n".join(lines) + "\n", "evidence": [], "notes": notes}
 
 
 def demo_interview_model(messages):
