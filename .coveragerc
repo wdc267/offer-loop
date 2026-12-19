@@ -1,0 +1,13 @@
+[run]
+branch = True
+source = offerloop
+omit =
+    offerloop/tests/*
+    offerloop/evaluate.py
+    offerloop/benchmark.py
+    offerloop/infrastructure/credentials.py
+
+[report]
+show_missing = True
+exclude_also =
+    if __name__ == .__main__.:

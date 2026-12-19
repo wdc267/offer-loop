@@ -1,7 +1,7 @@
 # OfferLoop
 
 > 面向计算机类应届毕业生的 AI 求职与智能面试教练  
-> 当前阶段：**Phase 1 — 用 MiniAgent 学习 Harness**
+> 当前阶段：**Phase 2 — OfferLoop Web 应用开发**
 
 OfferLoop 的长期目标是一条可验证的求职训练闭环：
 
@@ -11,7 +11,7 @@ OfferLoop 的长期目标是一条可验证的求职训练闭环：
      → 证据化评估 → 薄弱点训练 → 下一轮面试
 ```
 
-当前仓库实现的是学习用的 **MiniAgent Harness demo**，不是上述业务产品。它不依赖 LangChain、LangGraph 或 Agent SDK，重点是看懂一条调用链：**模型提出工具调用 → Harness 记录和审批 → 工具执行或被阻止 → 结果回填给模型**。
+仓库包含第一阶段的 MiniAgent Harness 和第二阶段的 OfferLoop Web 应用。第二阶段已实现简历上传与多份管理、JD 分析、岗位编辑、知识库选择及文本面试，并在模型发送入口进行个人信息脱敏。启动和当前限制见 [第二阶段说明](offerloop/README.md)。
 
 ## 快速体验
 
@@ -31,7 +31,7 @@ python -m mini_agent
 - M1–M4：Agent Loop、Tool Use、Permission、Hooks 与文件路径约束，已在 demo 中演示。
 - 下一步：M5 Context Compact。再往后学习 Memory、Task & State、Integrated Harness；Workflow Runtime、Goal Loop 可选。
 
-### Phase 2：OfferLoop（未启动）
+### Phase 2：OfferLoop（开发中）
 
 1. 简历上传与结构化、JD 分析与事实约束；
 2. 个性化面试题生成、文本模拟面试与状态机；

@@ -1,0 +1,56 @@
+name: offerloop-p0
+services:
+  database:
+    image: docker.m.daocloud.io/library/postgres:16
+    environment:
+      POSTGRES_USER: offerloop
+      POSTGRES_DB: offerloop
+      POSTGRES_PASSWORD: ${OFFERLOOP_DB_PASSWORD:?Provide a dedicated test database password}
+    volumes: ["postgres:/var/lib/postgresql/data"]
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -U offerloop -d offerloop"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    networks: [backend]
+  api:
+    build: {context: ., dockerfile: Dockerfile.offerloop, target: application}
+    environment:
+      OFFERLOOP_MODE: demo
+      FORWARDED_ALLOW_IPS: 172.30.88.2
+      OFFERLOOP_DATABASE_URL: postgresql://offerloop:${OFFERLOOP_DB_PASSWORD:?Provide a dedicated test database password}@database/offerloop
+    volumes: ["workspace:/data"]
+    depends_on:
+      database: {condition: service_healthy}
+    networks:
+      backend:
+      proxy:
+        ipv4_address: 172.30.88.3
+  worker:
+    build: {context: ., dockerfile: Dockerfile.offerloop, target: application}
+    command: [python, -m, offerloop.worker, --accounts]
+    environment:
+      OFFERLOOP_DATABASE_URL: postgresql://offerloop:${OFFERLOOP_DB_PASSWORD:?Provide a dedicated test database password}@database/offerloop
+    volumes: ["workspace:/data"]
+    depends_on: [api]
+    networks: [backend]
+  frontend:
+    build: {context: ., dockerfile: Dockerfile.offerloop, target: web}
+    ports: ["127.0.0.1:38088:80"]
+    depends_on: [api]
+    networks:
+      proxy:
+        ipv4_address: 172.30.88.2
+      web:
+volumes:
+  workspace:
+  postgres:
+networks:
+  backend:
+    internal: true
+  web:
+  proxy:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.88.0/24
